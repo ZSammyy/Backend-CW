@@ -1,0 +1,21 @@
+$kind: http-request
+name: "{{base_url}}/orders"
+description: ""
+url: "{{base_url}}/orders?phone=07123456789"
+method: GET
+queryParams:
+  phone: "07123456789"
+body:
+  type: json
+  content: "{\r
+
+    \  \"name\": \"Postman Test\",\r
+
+    \  \"phone\": \"07123456789\",\r
+
+    \  \"paymentMethod\": \"card-demo\",\r
+
+    \  \"lessonIDs\": [\"6af4ef5f437c531e424c1493\"]\r
+
+    }\r\n"
+order: 1000
