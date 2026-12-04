@@ -1,0 +1,8 @@
+$kind: http-request
+name: "{{base_url}}/orders"
+description: ""
+url: "{{base_url}}/orders?phone=07123"
+method: GET
+queryParams:
+  phone: "07123"
+order: 5000

@@ -1,5 +1,6 @@
 require("dotenv").config();
 
+const path = require("path");
 const express = require("express");
 const cors = require("cors");
 const { MongoClient, ObjectId } = require("mongodb");
@@ -20,22 +21,40 @@ app.use(cors());
 app.use(express.json());
 
 app.use((req, res, next) => {
-    console.log(`${new Date().toISOString()} - ${req.method} ${req.url}`);
+    console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
     next();
+});
+
+app.use(
+    "/images",
+    express.static(path.join(__dirname, "images"), { fallthrough: false })
+);
+
+app.use("/images", (error, req, res, next) => {
+    if (res.headersSent) {
+        return next(error);
+    }
+
+    if (error.status === 404) {
+        return res.status(404).json({ error: "Image not found." });
+    }
+
+    next(error);
 });
 
 app.get("/", (req, res) => {
     res.send("CWhub server is running.");
 });
 
-// Give older lesson documents a default option until they are updated in Compass.
 function getScheduleOptions(lesson) {
     if (Array.isArray(lesson.scheduleOptions) && lesson.scheduleOptions.length > 0) {
         return lesson.scheduleOptions.map((option, index) => ({
             ...option,
             id: String(option.id || `option-${index + 1}`),
             label: option.label || `Option ${index + 1}`,
-            space: Number(option.space) || 0,
+            space: Number.isFinite(Number(option.space))
+                ? Number(option.space)
+                : 0,
             sessions: Array.isArray(option.sessions) ? option.sessions : []
         }));
     }
@@ -64,18 +83,38 @@ function getSelectionsFromOrder(order) {
     }));
 }
 
+function distributeSpaces(total, options) {
+    if (!options.length) {
+        return [];
+    }
+
+    const spacesPerOption = Math.floor(total / options.length);
+    const remainingSpaces = total % options.length;
+
+    return options.map((option, index) => ({
+        ...option,
+        space: spacesPerOption + (index < remainingSpaces ? 1 : 0)
+    }));
+}
+
 async function reserveScheduleOption(lessonId, optionId) {
     const lessonObjectId = new ObjectId(lessonId);
-    const lesson = await db.collection("Lessons").findOne({ _id: lessonObjectId });
+    const lesson = await db.collection("Lessons").findOne({
+        _id: lessonObjectId
+    });
 
     if (!lesson) {
-        return { ok: false, message: "A selected lesson could not be found." };
+        return {
+            ok: false,
+            message: "A selected lesson could not be found."
+        };
     }
 
     if (Array.isArray(lesson.scheduleOptions) && lesson.scheduleOptions.length > 0) {
         const result = await db.collection("Lessons").updateOne(
             {
                 _id: lessonObjectId,
+                space: { $gt: 0 },
                 scheduleOptions: {
                     $elemMatch: {
                         id: optionId,
@@ -84,7 +123,10 @@ async function reserveScheduleOption(lessonId, optionId) {
                 }
             },
             {
-                $inc: { "scheduleOptions.$.space": -1 }
+                $inc: {
+                    "scheduleOptions.$.space": -1,
+                    space: -1
+                }
             }
         );
 
@@ -99,7 +141,10 @@ async function reserveScheduleOption(lessonId, optionId) {
     }
 
     if (optionId !== "default") {
-        return { ok: false, message: "The selected timetable option was not found." };
+        return {
+            ok: false,
+            message: "The selected timetable option was not found."
+        };
     }
 
     const result = await db.collection("Lessons").updateOne(
@@ -113,19 +158,28 @@ async function reserveScheduleOption(lessonId, optionId) {
     );
 
     if (result.matchedCount === 0) {
-        return { ok: false, message: "That lesson has no spaces left." };
+        return {
+            ok: false,
+            message: "That lesson has no spaces left."
+        };
     }
 
     return { ok: true };
 }
 
 async function restoreScheduleOption(lessonId, optionId) {
-    if (!ObjectId.isValid(lessonId)) return;
+    if (!ObjectId.isValid(lessonId)) {
+        return;
+    }
 
     const lessonObjectId = new ObjectId(lessonId);
-    const lesson = await db.collection("Lessons").findOne({ _id: lessonObjectId });
+    const lesson = await db.collection("Lessons").findOne({
+        _id: lessonObjectId
+    });
 
-    if (!lesson) return;
+    if (!lesson) {
+        return;
+    }
 
     if (Array.isArray(lesson.scheduleOptions) && lesson.scheduleOptions.length > 0) {
         await db.collection("Lessons").updateOne(
@@ -134,7 +188,10 @@ async function restoreScheduleOption(lessonId, optionId) {
                 "scheduleOptions.id": optionId
             },
             {
-                $inc: { "scheduleOptions.$.space": 1 }
+                $inc: {
+                    "scheduleOptions.$.space": 1,
+                    space: 1
+                }
             }
         );
 
@@ -147,24 +204,50 @@ async function restoreScheduleOption(lessonId, optionId) {
     );
 }
 
-// Get lessons. Search can match lesson details and timetable options.
 app.get("/lessons", async (req, res) => {
     try {
         const searchText = String(req.query.search || "").trim().toLowerCase();
-        const allLessons = await db.collection("Lessons").find({}).toArray();
+        const teacherText = String(req.query.teacher || "").trim().toLowerCase();
+
+        const allLessons = await db.collection("Lessons")
+            .find({}, { projection: { capacity: 0, startingEnrolment: 0 } })
+            .toArray();
 
         const lessons = allLessons
-            .map(lesson => ({
-                ...lesson,
-                scheduleOptions: getScheduleOptions(lesson)
-            }))
+            .map(lesson => {
+                const scheduleOptions = getScheduleOptions(lesson);
+                const totalSpace = scheduleOptions.reduce(
+                    (total, option) => total + option.space,
+                    0
+                );
+
+                return {
+                    ...lesson,
+                    space: totalSpace,
+                    scheduleOptions
+                };
+            })
             .filter(lesson => {
-                if (!searchText) return true;
+                const teacherName = [
+                    lesson.teacher?.firstName || "",
+                    lesson.teacher?.lastName || ""
+                ].join(" ").trim().toLowerCase();
+
+                if (teacherText && !teacherName.includes(teacherText)) {
+                    return false;
+                }
+
+                if (!searchText) {
+                    return true;
+                }
 
                 const searchableValues = [
                     lesson.topic,
                     lesson.location,
                     lesson.price,
+                    lesson.space,
+                    lesson.teacher?.firstName,
+                    lesson.teacher?.lastName,
                     ...lesson.scheduleOptions.flatMap(option => [
                         option.label,
                         option.space,
@@ -188,7 +271,6 @@ app.get("/lessons", async (req, res) => {
     }
 });
 
-// Save an order and reserve one space in each selected timetable option.
 app.post("/orders", async (req, res) => {
     const reservedSelections = [];
 
@@ -197,7 +279,6 @@ app.post("/orders", async (req, res) => {
         const phone = String(req.body.phone || "").trim();
         const paymentMethod = String(req.body.paymentMethod || "").trim();
         const allowedPaymentMethods = ["card-demo", "google-pay-demo"];
-
         const usesScheduleOptions = Array.isArray(req.body.lessonSelections);
 
         let lessonSelections;
@@ -208,7 +289,6 @@ app.post("/orders", async (req, res) => {
                 optionId: String(selection.optionId || "")
             }));
         } else if (Array.isArray(req.body.lessonIDs)) {
-            // Supports the older frontend while it is being updated.
             lessonSelections = req.body.lessonIDs.map(lessonId => ({
                 lessonId: String(lessonId),
                 optionId: "default"
@@ -220,6 +300,18 @@ app.post("/orders", async (req, res) => {
         if (!name || !phone || lessonSelections.length === 0) {
             return res.status(400).json({
                 error: "Name, phone, and at least one lesson are required."
+            });
+        }
+
+        if (!/^[A-Za-z ]+$/.test(name)) {
+            return res.status(400).json({
+                error: "Name must contain letters and spaces only."
+            });
+        }
+
+        if (!/^[0-9]+$/.test(phone)) {
+            return res.status(400).json({
+                error: "Phone number must contain numbers only."
             });
         }
 
@@ -237,8 +329,6 @@ app.post("/orders", async (req, res) => {
             });
         }
 
-        // New frontend requests reserve option spaces here.
-        // Older requests continue using the existing PUT /lessons/:id route.
         if (usesScheduleOptions) {
             for (const selection of lessonSelections) {
                 const reservation = await reserveScheduleOption(
@@ -284,7 +374,10 @@ app.post("/orders", async (req, res) => {
     } catch (error) {
         for (const reserved of reservedSelections) {
             try {
-                await restoreScheduleOption(reserved.lessonId, reserved.optionId);
+                await restoreScheduleOption(
+                    reserved.lessonId,
+                    reserved.optionId
+                );
             } catch (restoreError) {
                 console.error("Could not restore a reserved space:", restoreError);
             }
@@ -295,7 +388,6 @@ app.post("/orders", async (req, res) => {
     }
 });
 
-// Find orders by checkout phone number.
 app.get("/orders", async (req, res) => {
     const phone = String(req.query.phone || "").trim();
 
@@ -311,7 +403,10 @@ app.get("/orders", async (req, res) => {
             .sort({ createdAt: -1 })
             .toArray();
 
-        const allSelections = orders.flatMap(order => getSelectionsFromOrder(order));
+        const allSelections = orders.flatMap(order =>
+            getSelectionsFromOrder(order)
+        );
+
         const lessonObjectIds = [
             ...new Set(allSelections.map(selection => selection.lessonId))
         ]
@@ -320,7 +415,10 @@ app.get("/orders", async (req, res) => {
 
         const lessonDocuments = lessonObjectIds.length > 0
             ? await db.collection("Lessons")
-                .find({ _id: { $in: lessonObjectIds } })
+                .find(
+                    { _id: { $in: lessonObjectIds } },
+                    { projection: { capacity: 0, startingEnrolment: 0 } }
+                )
                 .toArray()
             : [];
 
@@ -335,13 +433,18 @@ app.get("/orders", async (req, res) => {
                 .map(selection => {
                     const lesson = lessonsById.get(selection.lessonId);
 
-                    if (!lesson) return null;
+                    if (!lesson) {
+                        return null;
+                    }
 
                     const options = getScheduleOptions(lesson);
-                    const option = options.find(item => item.id === selection.optionId)
-                        || options[0];
+                    const option = options.find(item =>
+                        item.id === selection.optionId
+                    ) || options[0];
 
-                    if (!option) return null;
+                    if (!option) {
+                        return null;
+                    }
 
                     return {
                         ...lesson,
@@ -369,7 +472,6 @@ app.get("/orders", async (req, res) => {
     }
 });
 
-// Reschedule one lesson to another lesson or timetable option.
 app.put("/orders/:id/reschedule", async (req, res) => {
     const { id } = req.params;
     const phone = String(req.body.phone || "").trim();
@@ -501,7 +603,6 @@ app.put("/orders/:id/reschedule", async (req, res) => {
     }
 });
 
-// Cancel an order and restore all its selected timetable spaces.
 app.delete("/orders/:id", async (req, res) => {
     const { id } = req.params;
     const phone = String(req.body.phone || "").trim();
@@ -543,58 +644,189 @@ app.delete("/orders/:id", async (req, res) => {
     }
 });
 
-// Update spaces for an older client or for one specific timetable option.
 app.put("/lessons/:id", async (req, res) => {
     const { id } = req.params;
-    const space = Number(req.body.space);
-    const scheduleOptionId = String(req.body.scheduleOptionId || "");
 
     if (!ObjectId.isValid(id)) {
         return res.status(400).json({ error: "Invalid lesson ID." });
     }
 
-    if (!Number.isInteger(space) || space < 0) {
+    if (
+        !req.body
+        || typeof req.body !== "object"
+        || Array.isArray(req.body)
+    ) {
+        return res.status(400).json({ error: "Lesson updates must be an object." });
+    }
+
+    const updates = { ...req.body };
+    const scheduleOptionId = String(updates.scheduleOptionId || "");
+    delete updates.scheduleOptionId;
+
+    const invalidKey = Object.keys(updates).some(key =>
+        key === "_id" || key.startsWith("$") || key.includes(".")
+    );
+
+    if (invalidKey) {
         return res.status(400).json({
-            error: "Space must be a non-negative whole number."
+            error: "One or more lesson field names are invalid."
+        });
+    }
+
+    if (Object.keys(updates).length === 0) {
+        return res.status(400).json({
+            error: "No lesson fields were provided."
         });
     }
 
     try {
-        let result;
+        const lessonCollection = db.collection("Lessons");
+        const lessonObjectId = new ObjectId(id);
+        const lesson = await lessonCollection.findOne({
+            _id: lessonObjectId
+        });
+
+        if (!lesson) {
+            return res.status(404).json({ error: "Lesson not found." });
+        }
 
         if (scheduleOptionId) {
-            result = await db.collection("Lessons").updateOne(
-                {
-                    _id: new ObjectId(id),
-                    "scheduleOptions.id": scheduleOptionId
-                },
-                {
-                    $set: { "scheduleOptions.$.space": space }
+            if (
+                Object.keys(updates).length !== 1
+                || !Object.prototype.hasOwnProperty.call(updates, "space")
+            ) {
+                return res.status(400).json({
+                    error: "A timetable option update can only change its spaces."
+                });
+            }
+
+            const space = Number(updates.space);
+
+            if (!Number.isInteger(space) || space < 0) {
+                return res.status(400).json({
+                    error: "Space must be a non-negative whole number."
+                });
+            }
+
+            if (
+                Array.isArray(lesson.scheduleOptions)
+                && lesson.scheduleOptions.length > 0
+            ) {
+                const option = lesson.scheduleOptions.find(
+                    item => String(item.id) === scheduleOptionId
+                );
+
+                if (!option) {
+                    return res.status(404).json({
+                        error: "Timetable option not found."
+                    });
+                }
+
+                const difference = space - Number(option.space || 0);
+
+                await lessonCollection.updateOne(
+                    {
+                        _id: lessonObjectId,
+                        "scheduleOptions.id": scheduleOptionId
+                    },
+                    {
+                        $set: { "scheduleOptions.$.space": space },
+                        $inc: { space: difference }
+                    }
+                );
+            } else if (scheduleOptionId === "default") {
+                await lessonCollection.updateOne(
+                    { _id: lessonObjectId },
+                    { $set: { space } }
+                );
+            } else {
+                return res.status(404).json({
+                    error: "Timetable option not found."
+                });
+            }
+
+            return res.json({ message: "Lesson spaces updated." });
+        }
+
+        if (Object.prototype.hasOwnProperty.call(updates, "space")) {
+            const space = Number(updates.space);
+
+            if (!Number.isInteger(space) || space < 0) {
+                return res.status(400).json({
+                    error: "Space must be a non-negative whole number."
+                });
+            }
+
+            updates.space = space;
+
+            if (
+                Array.isArray(lesson.scheduleOptions)
+                && lesson.scheduleOptions.length > 0
+                && !Object.prototype.hasOwnProperty.call(updates, "scheduleOptions")
+            ) {
+                updates.scheduleOptions = distributeSpaces(
+                    space,
+                    lesson.scheduleOptions
+                );
+            }
+        }
+
+        if (Object.prototype.hasOwnProperty.call(updates, "scheduleOptions")) {
+            if (
+                !Array.isArray(updates.scheduleOptions)
+                || updates.scheduleOptions.length === 0
+            ) {
+                return res.status(400).json({
+                    error: "A lesson must have at least one timetable option."
+                });
+            }
+
+            updates.scheduleOptions = updates.scheduleOptions.map(
+                (option, index) => {
+                    const optionSpace = Number(option.space);
+
+                    if (!Number.isInteger(optionSpace) || optionSpace < 0) {
+                        throw new Error(
+                            `Timetable option ${index + 1} has an invalid space value.`
+                        );
+                    }
+
+                    return {
+                        ...option,
+                        id: String(option.id || `option-${index + 1}`),
+                        label: String(option.label || `Option ${index + 1}`),
+                        space: optionSpace,
+                        sessions: Array.isArray(option.sessions)
+                            ? option.sessions
+                            : []
+                    };
                 }
             );
-        } else {
-            result = await db.collection("Lessons").updateOne(
-                { _id: new ObjectId(id) },
-                { $set: { space } }
+
+            updates.space = updates.scheduleOptions.reduce(
+                (total, option) => total + option.space,
+                0
             );
         }
 
+        const result = await lessonCollection.updateOne(
+            { _id: lessonObjectId },
+            { $set: updates }
+        );
+
         if (result.matchedCount === 0) {
-            return res.status(404).json({
-                error: "Lesson or timetable option not found."
-            });
+            return res.status(404).json({ error: "Lesson not found." });
         }
 
-        res.json({ message: "Lesson spaces updated." });
+        res.json({ message: "Lesson updated." });
     } catch (error) {
-        console.error("Could not update lesson spaces:", error);
-        res.status(500).json({
-            error: "Could not update lesson spaces."
+        console.error("Could not update lesson:", error);
+        res.status(400).json({
+            error: error.message || "Could not update the lesson."
         });
     }
 });
 
-// Count the number of purchased slots for a lesson.
 app.get("/enrolment/:lessonid", async (req, res) => {
     const lessonId = req.params.lessonid;
 
@@ -603,9 +835,18 @@ app.get("/enrolment/:lessonid", async (req, res) => {
     }
 
     try {
+        const lesson = await db.collection("Lessons").findOne(
+            { _id: new ObjectId(lessonId) },
+            { projection: { enrolment: 1 } }
+        );
+
+        if (!lesson) {
+            return res.status(404).json({ error: "Lesson not found." });
+        }
+
         const orders = await db.collection("order").find({}).toArray();
 
-        const enrolment = orders.reduce((total, order) => {
+        const purchasedSlots = orders.reduce((total, order) => {
             const selections = getSelectionsFromOrder(order);
 
             return total + selections.filter(
@@ -613,14 +854,18 @@ app.get("/enrolment/:lessonid", async (req, res) => {
             ).length;
         }, 0);
 
-        res.json({ lessonId, enrolment });
+        const enrolmentCount = Math.max(0, Number(lesson.enrolment) || 0);
+
+        res.json({
+            lessonId,
+            enrolment: enrolmentCount + purchasedSlots
+        });
     } catch (error) {
         console.error("Could not get enrolment:", error);
         res.status(500).json({ error: "Could not get enrolment." });
     }
 });
 
-// Get notifications for a phone number.
 app.get("/notifications", async (req, res) => {
     const phone = String(req.query.phone || "").trim();
 
@@ -641,7 +886,6 @@ app.get("/notifications", async (req, res) => {
     }
 });
 
-// Save a notification.
 app.post("/notifications", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
     const message = String(req.body.message || "").trim();
@@ -675,7 +919,6 @@ app.post("/notifications", async (req, res) => {
     }
 });
 
-// Mark all notifications as read.
 app.patch("/notifications/read-all", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
 
@@ -698,7 +941,6 @@ app.patch("/notifications/read-all", async (req, res) => {
     }
 });
 
-// Mark one notification as read.
 app.patch("/notifications/:id/read", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
     const { id } = req.params;
@@ -730,7 +972,6 @@ app.patch("/notifications/:id/read", async (req, res) => {
     }
 });
 
-// Delete one notification.
 app.delete("/notifications/:id", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
     const { id } = req.params;
@@ -762,7 +1003,6 @@ app.delete("/notifications/:id", async (req, res) => {
     }
 });
 
-// Clear all notifications for a phone number.
 app.delete("/notifications", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
 

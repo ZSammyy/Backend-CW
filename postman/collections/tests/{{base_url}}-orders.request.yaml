@@ -1,12 +1,10 @@
 $kind: http-request
 name: "{{base_url}}/orders"
 description: ""
-url: "{{base_url}}/orders?phone=07123456789"
+url: "{{base_url}}/lessons"
 method: GET
-queryParams:
-  phone: "07123456789"
 body:
-  type: json
+  type: html
   content: "{\r
 
     \  \"name\": \"Postman Test\",\r

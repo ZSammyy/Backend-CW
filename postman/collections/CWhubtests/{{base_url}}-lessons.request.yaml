@@ -1,0 +1,6 @@
+$kind: http-request
+name: "{{base_url}}/lessons"
+description: ""
+url: "{{base_url}}/lessons"
+method: GET
+order: 1000

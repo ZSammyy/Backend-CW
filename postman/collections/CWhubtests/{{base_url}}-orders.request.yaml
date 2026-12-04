@@ -1,0 +1,19 @@
+$kind: http-request
+name: "{{base_url}}/orders"
+description: ""
+url: "{{base_url}}/orders"
+method: POST
+body:
+  type: json
+  content: "{\r
+
+    \  \"name\": \"Postman Test\",\r
+
+    \  \"phone\": \"07123\",\r
+
+    \  \"paymentMethod\": \"card-demo\",\r
+
+    \  \"lessonIDs\": [\"6b11de56f5257818a616d076\"]\r
+
+    }\r\n"
+order: 2000

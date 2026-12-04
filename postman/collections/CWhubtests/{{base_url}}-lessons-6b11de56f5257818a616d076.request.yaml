@@ -1,0 +1,9 @@
+$kind: http-request
+name: "{{base_url}}/lessons/6b11de56f5257818a616d076"
+description: ""
+url: "{{base_url}}/lessons/6b11de56f5257818a616d076"
+method: PUT
+body:
+  type: json
+  content: "{\r\n  \"space\": 4\r\n}"
+order: 4000
