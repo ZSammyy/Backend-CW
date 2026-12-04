@@ -10,31 +10,33 @@ const app = express();
 const port = process.env.PORT || 3000;
 const dbName = "CWhubbase";
 
+// Stop early if the database URI is missing from the environment.
 if (!process.env.MONGODB_URI) {
     console.error("MONGODB_URI is missing from the environment.");
     process.exit(1);
 }
 
-// Keep the MongoDB connection in one client shared by all route handlers.
+// One shared MongoDB client for all route handlers.
 const client = new MongoClient(process.env.MONGODB_URI);
 let db;
 
-// Let the browser frontend call this API and parse incoming JSON request bodies.
+// Enable CORS and JSON body parsing for the frontend.
 app.use(cors());
 app.use(express.json());
 
-// Log each request method and path so API activity is visible in the server terminal.
+// Log every request for debugging.
 app.use((req, res, next) => {
     console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
     next();
 });
 
+// Serve static images from the images folder.
 app.use(
     "/images",
     express.static(path.join(__dirname, "images"), { fallthrough: false })
 );
 
-// Turn missing image files into a clear JSON response for the frontend.
+// Return a JSON 404 when an image is missing.
 app.use("/images", (error, req, res, next) => {
     if (res.headersSent) {
         return next(error);
@@ -47,12 +49,12 @@ app.use("/images", (error, req, res, next) => {
     next(error);
 });
 
-// A small health response confirms that the server is running.
+// Health check endpoint.
 app.get("/", (req, res) => {
     res.send("CWhub server is running.");
 });
 
-// Normalize timetable records so old lessons and newer option-based lessons use one shape.
+// Normalize timetable records so old and new lesson formats share one shape.
 function getScheduleOptions(lesson) {
     if (Array.isArray(lesson.scheduleOptions) && lesson.scheduleOptions.length > 0) {
         return lesson.scheduleOptions.map((option, index) => ({
@@ -76,7 +78,7 @@ function getScheduleOptions(lesson) {
     ];
 }
 
-// Convert newer timetable selections and older lesson ID lists into consistent pairs.
+// Convert old and new order formats into consistent lesson/option pairs.
 function getSelectionsFromOrder(order) {
     if (Array.isArray(order.lessonSelections)) {
         return order.lessonSelections.map(selection => ({
@@ -91,7 +93,7 @@ function getSelectionsFromOrder(order) {
     }));
 }
 
-// Split a total space count across options and give any remainder to the first options.
+// Evenly distribute total spaces across options, giving remainder to the first options.
 function distributeSpaces(total, options) {
     if (!options.length) {
         return [];
@@ -106,7 +108,7 @@ function distributeSpaces(total, options) {
     }));
 }
 
-// Reserve a place only if MongoDB still reports space, preventing overbooking.
+// Atomically reserve one space for a timetable option to prevent overbooking.
 async function reserveScheduleOption(lessonId, optionId) {
     const lessonObjectId = new ObjectId(lessonId);
     const lesson = await db.collection("Lessons").findOne({
@@ -120,6 +122,7 @@ async function reserveScheduleOption(lessonId, optionId) {
         };
     }
 
+    // For option-based lessons, decrement both the option and the total space.
     if (Array.isArray(lesson.scheduleOptions) && lesson.scheduleOptions.length > 0) {
         const result = await db.collection("Lessons").updateOne(
             {
@@ -157,6 +160,7 @@ async function reserveScheduleOption(lessonId, optionId) {
         };
     }
 
+    // Legacy lessons without options only have a total space field.
     const result = await db.collection("Lessons").updateOne(
         {
             _id: lessonObjectId,
@@ -177,7 +181,7 @@ async function reserveScheduleOption(lessonId, optionId) {
     return { ok: true };
 }
 
-// Return a reserved place after cancellation, rescheduling, or a later order failure.
+// Return a reserved space after cancellation, rescheduling, or a failed order.
 async function restoreScheduleOption(lessonId, optionId) {
     if (!ObjectId.isValid(lessonId)) {
         return;
@@ -192,6 +196,7 @@ async function restoreScheduleOption(lessonId, optionId) {
         return;
     }
 
+    // Increment both the specific option and the lesson total.
     if (Array.isArray(lesson.scheduleOptions) && lesson.scheduleOptions.length > 0) {
         await db.collection("Lessons").updateOne(
             {
@@ -215,10 +220,10 @@ async function restoreScheduleOption(lessonId, optionId) {
     );
 }
 
-// Return lessons with normalized timetable choices and without internal capacity fields.
+// Return all lessons with normalized timetable options, hiding internal capacity fields.
 app.get("/lessons", async (req, res) => {
     try {
-        // Normalize filters once so searches ignore leading, trailing, and letter case differences.
+        // Normalize filter text so searches ignore case and extra whitespace.
         const searchText = String(req.query.search || "").trim().toLowerCase();
         const teacherText = String(req.query.teacher || "").trim().toLowerCase();
 
@@ -229,6 +234,7 @@ app.get("/lessons", async (req, res) => {
         const lessons = allLessons
             .map(lesson => {
                 const scheduleOptions = getScheduleOptions(lesson);
+                // Recalculate total space from all options for consistency.
                 const totalSpace = scheduleOptions.reduce(
                     (total, option) => total + option.space,
                     0
@@ -254,7 +260,7 @@ app.get("/lessons", async (req, res) => {
                     return true;
                 }
 
-                // Include teacher, timetable, session, and lesson details in the text search.
+                // Search across lesson details, teacher name, and timetable sessions.
                 const searchableValues = [
                     lesson.topic,
                     lesson.location,
@@ -285,9 +291,9 @@ app.get("/lessons", async (req, res) => {
     }
 });
 
-// Validate checkout details, reserve the selected places, and save the order.
+// Validate checkout details, reserve spaces, and save the order.
 app.post("/orders", async (req, res) => {
-    // Track successful reservations so they can be returned if checkout later fails.
+    // Track successful reservations so they can be rolled back if checkout fails.
     const reservedSelections = [];
 
     try {
@@ -295,6 +301,7 @@ app.post("/orders", async (req, res) => {
         const phone = String(req.body.phone || "").trim();
         const paymentMethod = String(req.body.paymentMethod || "").trim();
         const allowedPaymentMethods = ["card-demo", "google-pay-demo"];
+        // Newer clients send lessonSelections; older ones send lessonIDs.
         const usesScheduleOptions = Array.isArray(req.body.lessonSelections);
 
         let lessonSelections;
@@ -313,6 +320,7 @@ app.post("/orders", async (req, res) => {
             lessonSelections = [];
         }
 
+        // Validate required fields.
         if (!name || !phone || lessonSelections.length === 0) {
             return res.status(400).json({
                 error: "Name, phone, and at least one lesson are required."
@@ -331,7 +339,7 @@ app.post("/orders", async (req, res) => {
             });
         }
 
-        // Reject malformed MongoDB lesson IDs before attempting any space updates.
+        // Reject malformed lesson or option IDs before any database updates.
         if (!lessonSelections.every(selection =>
             ObjectId.isValid(selection.lessonId) && selection.optionId
         )) {
@@ -346,8 +354,8 @@ app.post("/orders", async (req, res) => {
             });
         }
 
+        // Reserve each selected timetable; roll back earlier reservations if any fail.
         if (usesScheduleOptions) {
-            // Reserve each selected timetable; undo earlier reservations if a later one is unavailable.
             for (const selection of lessonSelections) {
                 const reservation = await reserveScheduleOption(
                     selection.lessonId,
@@ -373,7 +381,7 @@ app.post("/orders", async (req, res) => {
 
         const lessonIDs = lessonSelections.map(selection => selection.lessonId);
 
-        // Save the customer and timetable IDs so the order can be rebuilt from current lesson data.
+        // Save the order with both new and legacy lesson ID fields.
         const order = {
             name,
             phone,
@@ -384,7 +392,7 @@ app.post("/orders", async (req, res) => {
             createdAt: new Date()
         };
 
-        // Write the completed order after all selected timetable spaces have been reserved.
+        // Persist the order only after all spaces are successfully reserved.
         const result = await db.collection("order").insertOne(order);
 
         res.status(201).json({
@@ -392,6 +400,7 @@ app.post("/orders", async (req, res) => {
             orderId: result.insertedId
         });
     } catch (error) {
+        // Roll back any reserved spaces if an unexpected error occurs.
         for (const reserved of reservedSelections) {
             try {
                 await restoreScheduleOption(
@@ -408,7 +417,7 @@ app.post("/orders", async (req, res) => {
     }
 });
 
-// Find orders by checkout phone and attach the matching lesson and timetable details.
+// Find orders by phone and attach matching lesson and timetable details.
 app.get("/orders", async (req, res) => {
     const phone = String(req.query.phone || "").trim();
 
@@ -428,7 +437,7 @@ app.get("/orders", async (req, res) => {
             getSelectionsFromOrder(order)
         );
 
-        // Deduplicate lesson IDs so all details can be loaded in a single database query.
+        // Deduplicate lesson IDs so all details load in one query.
         const lessonObjectIds = [
             ...new Set(allSelections.map(selection => selection.lessonId))
         ]
@@ -448,7 +457,7 @@ app.get("/orders", async (req, res) => {
             lessonDocuments.map(lesson => [String(lesson._id), lesson])
         );
 
-        // Rebuild each order response with the selected option, its sessions, and current lesson details.
+        // Rebuild each order with its selected timetable option and current lesson data.
         const ordersWithLessons = orders.map(order => {
             const selections = getSelectionsFromOrder(order);
 
@@ -495,12 +504,13 @@ app.get("/orders", async (req, res) => {
     }
 });
 
-// Replace one lesson timetable while checking ownership and availability.
+// Replace one lesson timetable in an order, checking ownership and availability.
 app.put("/orders/:id/reschedule", async (req, res) => {
     const { id } = req.params;
     const phone = String(req.body.phone || "").trim();
     const oldLessonId = String(req.body.oldLessonId || "");
     const newLessonId = String(req.body.newLessonId || "");
+    // Accept both the new and legacy field names for option IDs.
     const oldOptionId = String(
         req.body.oldOptionId || req.body.oldScheduleOptionId || ""
     );
@@ -508,6 +518,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
         req.body.newOptionId || req.body.newScheduleOptionId || ""
     );
 
+    // Validate all IDs before querying the database.
     if (
         !ObjectId.isValid(id)
         || !ObjectId.isValid(oldLessonId)
@@ -524,6 +535,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
 
     try {
         const orderCollection = db.collection("order");
+        // Find the order only if the phone number matches the owner.
         const order = await orderCollection.findOne({
             _id: new ObjectId(id),
             phone
@@ -534,7 +546,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
         }
 
         const selections = getSelectionsFromOrder(order);
-        // Locate the exact lesson and timetable pair that the customer wants to replace.
+        // Find the exact lesson and timetable pair being replaced.
         const oldIndex = selections.findIndex(selection =>
             selection.lessonId === oldLessonId
             && (!oldOptionId || selection.optionId === oldOptionId)
@@ -567,6 +579,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
 
         const oldSelection = selections[oldIndex];
 
+        // Reject rescheduling to the exact same lesson and option.
         if (
             oldSelection.lessonId === newLessonId
             && oldSelection.optionId === chosenNewOption.id
@@ -576,6 +589,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
             });
         }
 
+        // Reserve the new timetable before releasing the old one.
         const reservation = await reserveScheduleOption(
             newLessonId,
             chosenNewOption.id
@@ -595,6 +609,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
             selection => selection.lessonId
         );
 
+        // Update the order only if it still exists for this phone number.
         const updateResult = await orderCollection.updateOne(
             { _id: order._id, phone },
             {
@@ -607,6 +622,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
         );
 
         if (updateResult.matchedCount === 0) {
+            // If the order changed, release the newly reserved space.
             await restoreScheduleOption(newLessonId, chosenNewOption.id);
 
             return res.status(409).json({
@@ -614,6 +630,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
             });
         }
 
+        // Return the space from the old timetable after a successful update.
         await restoreScheduleOption(
             oldSelection.lessonId,
             oldSelection.optionId
@@ -628,7 +645,7 @@ app.put("/orders/:id/reschedule", async (req, res) => {
     }
 });
 
-// Delete a phone-verified order and return each booked place to its timetable.
+// Delete a phone-verified order and return all booked spaces to their timetables.
 app.delete("/orders/:id", async (req, res) => {
     const { id } = req.params;
     const phone = String(req.body.phone || "").trim();
@@ -643,6 +660,7 @@ app.delete("/orders/:id", async (req, res) => {
 
     try {
         const orderCollection = db.collection("order");
+        // Only allow deletion if the phone number matches the order owner.
         const order = await orderCollection.findOne({
             _id: new ObjectId(id),
             phone
@@ -654,7 +672,7 @@ app.delete("/orders/:id", async (req, res) => {
 
         await orderCollection.deleteOne({ _id: order._id });
 
-        // Restore a place for every timetable selection included in the cancelled order.
+        // Restore a space for every timetable selection in the cancelled order.
         for (const selection of getSelectionsFromOrder(order)) {
             await restoreScheduleOption(
                 selection.lessonId,
@@ -671,7 +689,7 @@ app.delete("/orders/:id", async (req, res) => {
     }
 });
 
-// Apply validated lesson edits, including changes to total or option-specific spaces.
+// Apply validated lesson edits, including total or option-specific space changes.
 app.put("/lessons/:id", async (req, res) => {
     const { id } = req.params;
 
@@ -687,11 +705,13 @@ app.put("/lessons/:id", async (req, res) => {
         return res.status(400).json({ error: "Lesson updates must be an object." });
     }
 
-    // Copy the submitted fields so reserved MongoDB keys can be rejected before updating.
+    // Copy the body so reserved MongoDB keys can be rejected before updating.
     const updates = { ...req.body };
+    // scheduleOptionId indicates an option-specific update and is not saved directly.
     const scheduleOptionId = String(updates.scheduleOptionId || "");
     delete updates.scheduleOptionId;
 
+    // Reject MongoDB reserved keys and field names containing dots.
     const invalidKey = Object.keys(updates).some(key =>
         key === "_id" || key.startsWith("$") || key.includes(".")
     );
@@ -719,6 +739,7 @@ app.put("/lessons/:id", async (req, res) => {
             return res.status(404).json({ error: "Lesson not found." });
         }
 
+        // Handle an update to a single timetable option's space.
         if (scheduleOptionId) {
             if (
                 Object.keys(updates).length !== 1
@@ -751,7 +772,7 @@ app.put("/lessons/:id", async (req, res) => {
                     });
                 }
 
-                // Apply only the change in this option so the lesson total stays in sync.
+                // Apply only the difference so the lesson total stays in sync.
                 const difference = space - Number(option.space || 0);
 
                 await lessonCollection.updateOne(
@@ -765,6 +786,7 @@ app.put("/lessons/:id", async (req, res) => {
                     }
                 );
             } else if (scheduleOptionId === "default") {
+                // Legacy lessons use a single default option stored as total space.
                 await lessonCollection.updateOne(
                     { _id: lessonObjectId },
                     { $set: { space } }
@@ -778,6 +800,7 @@ app.put("/lessons/:id", async (req, res) => {
             return res.json({ message: "Lesson spaces updated." });
         }
 
+        // When updating total space, redistribute it across options if they exist.
         if (Object.prototype.hasOwnProperty.call(updates, "space")) {
             const space = Number(updates.space);
 
@@ -801,7 +824,7 @@ app.put("/lessons/:id", async (req, res) => {
             }
         }
 
-        // Validate and normalize timetable choices before saving their combined space total.
+        // Validate and normalize timetable options before saving their combined total.
         if (Object.prototype.hasOwnProperty.call(updates, "scheduleOptions")) {
             if (
                 !Array.isArray(updates.scheduleOptions)
@@ -834,6 +857,7 @@ app.put("/lessons/:id", async (req, res) => {
                 }
             );
 
+            // Keep the lesson total equal to the sum of all option spaces.
             updates.space = updates.scheduleOptions.reduce(
                 (total, option) => total + option.space,
                 0
@@ -858,7 +882,7 @@ app.put("/lessons/:id", async (req, res) => {
     }
 });
 
-// Report saved enrolment plus the number of matching lesson selections in active orders.
+// Report saved enrolment plus the number of matching selections in active orders.
 app.get("/enrolment/:lessonid", async (req, res) => {
     const lessonId = req.params.lessonid;
 
@@ -899,7 +923,7 @@ app.get("/enrolment/:lessonid", async (req, res) => {
     }
 });
 
-// Return only notifications associated with the submitted phone number.
+// Return only notifications belonging to the submitted phone number.
 app.get("/notifications", async (req, res) => {
     const phone = String(req.query.phone || "").trim();
 
@@ -920,7 +944,7 @@ app.get("/notifications", async (req, res) => {
     }
 });
 
-// Save a new unread notification with a creation time for the frontend to display.
+// Save a new unread notification with a creation timestamp.
 app.post("/notifications", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
     const message = String(req.body.message || "").trim();
@@ -954,7 +978,7 @@ app.post("/notifications", async (req, res) => {
     }
 });
 
-// Mark only this phone number’s unread notifications as read.
+// Mark all unread notifications for one phone number as read.
 app.patch("/notifications/read-all", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
 
@@ -977,7 +1001,7 @@ app.patch("/notifications/read-all", async (req, res) => {
     }
 });
 
-// Update one notification only when both its ID and phone number match.
+// Mark one notification as read only if both its ID and phone number match.
 app.patch("/notifications/:id/read", async (req, res) => {
     const phone = String(req.body.phone || "").trim();
     const { id } = req.params;
@@ -1060,7 +1084,7 @@ app.delete("/notifications", async (req, res) => {
     }
 });
 
-// Open MongoDB first so the API does not accept requests before its data store is ready.
+// Connect to MongoDB first, then start the server so requests are not accepted early.
 async function startServer() {
     try {
         await client.connect();
